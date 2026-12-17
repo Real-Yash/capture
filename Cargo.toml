@@ -1,0 +1,42 @@
+[package]
+name = "capture"
+version = "0.1.0"
+edition = "2021"
+description = "Linux-native, keyboard-first screen recorder"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+thiserror = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+directories = "5"
+chrono = { version = "0.4", features = ["clock"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+which = "6"
+libc = "0.2"
+signal-hook = "0.3"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+
+# GUI (GTK4/libadwaita)
+gtk4 = { version = "0.9", package = "gtk4", features = ["v4_10"] }
+libadwaita = { version = "0.7", features = ["v1_5"] }
+glib = "0.20"
+
+# Portals / D-Bus (Wayland screencast, global shortcuts)
+ashpd = { version = "0.10", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+zbus = "4"
+futures-util = "0.3"
+
+# X11 helpers
+x11rb = { version = "0.13", features = ["randr"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
