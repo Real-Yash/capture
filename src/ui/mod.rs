@@ -1,16 +1,18 @@
+mod preferences;
+
 use crate::backend::display;
+use crate::backend::ffmpeg::ToggleResult;
+use crate::backend::state::RecordingState;
 use crate::backend::RecorderManager;
 use crate::config::{AppConfig, CaptureMode};
 use crate::control;
 use anyhow::Result;
 use gtk4::prelude::*;
-use gtk4::{
-    glib, Align, Box as GtkBox, Button, DropDown, Entry, Grid, Label, Orientation, ScrolledWindow,
-    SpinButton, Switch,
-};
+use gtk4::{gio, glib, Align, Box as GtkBox, Button, Image, Justification, Label, Orientation};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use parking_lot::Mutex;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,28 +34,44 @@ pub fn run(config: AppConfig) -> Result<()> {
 }
 
 #[derive(Clone)]
-struct Choice {
-    ids: Rc<Vec<String>>,
+pub(crate) struct Choice {
+    pub(crate) ids: Rc<Vec<String>>,
 }
 
-fn make_dropdown(items: &[(&str, &str)]) -> (DropDown, Choice) {
-    let labels: Vec<&str> = items.iter().map(|(_, l)| *l).collect();
+pub(crate) fn combo_row(
+    title: &str,
+    items: &[(&str, &str)],
+    current: &str,
+) -> (adw::ComboRow, Choice) {
+    let labels: Vec<&str> = items.iter().map(|(_, label)| *label).collect();
     let ids: Vec<String> = items.iter().map(|(id, _)| id.to_string()).collect();
-    let dd = DropDown::from_strings(&labels);
-    (dd, Choice { ids: Rc::new(ids) })
+    let model = gtk4::StringList::new(&labels);
+    let row = adw::ComboRow::builder().title(title).model(&model).build();
+    let choice = Choice {
+        ids: Rc::new(ids),
+    };
+    if let Some((idx, _)) = choice
+        .ids
+        .iter()
+        .enumerate()
+        .find(|(_, id)| id.as_str() == current)
+    {
+        row.set_selected(idx as u32);
+    }
+    (row, choice)
 }
 
-fn dropdown_selected_id(dd: &DropDown, choice: &Choice) -> Option<String> {
-    let idx = dd.selected();
+pub(crate) fn choice_id(row: &adw::ComboRow, choice: &Choice) -> Option<String> {
+    let idx = row.selected();
     if idx == gtk4::INVALID_LIST_POSITION {
         return None;
     }
     choice.ids.get(idx as usize).cloned()
 }
 
-fn dropdown_set_id(dd: &DropDown, choice: &Choice, id: &str) {
-    if let Some((idx, _)) = choice.ids.iter().enumerate().find(|(_, v)| v.as_str() == id) {
-        dd.set_selected(idx as u32);
+pub(crate) fn save_config(config: &Arc<Mutex<AppConfig>>) {
+    if let Err(e) = config.lock().save() {
+        tracing::warn!("failed to save config: {e}");
     }
 }
 
@@ -61,105 +79,92 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
     let manager = Arc::new(RecorderManager::new());
 
     // Start control socket so WM keybinds / CLI can control the running UI.
-    let control_config = config.clone();
-    if let Err(e) = control::start_control_server(manager.clone(), control_config) {
+    if let Err(e) = control::start_control_server(manager.clone(), config.clone()) {
         tracing::warn!("failed to start control socket: {e}");
     }
     // Start global shortcut listener (reads configured shortcuts; best-effort X11 grab).
-    let shortcuts_config = config.clone();
-    if let Err(e) = crate::shortcuts::start_x11_listener(manager.clone(), shortcuts_config) {
+    if let Err(e) = crate::shortcuts::start_x11_listener(manager.clone(), config.clone()) {
         tracing::warn!("failed to start global shortcut listener: {e}");
     }
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Capture")
-        .default_width(760)
-        .default_height(720)
+        .default_width(460)
+        .default_height(560)
         .build();
 
     let header = adw::HeaderBar::new();
-    let title = adw::WindowTitle::new("Capture", "Linux screen recorder");
-    header.set_title_widget(Some(&title));
 
-    let root = GtkBox::new(Orientation::Vertical, 0);
-    root.append(&header);
+    let menu = gio::Menu::new();
+    let menu_section = gio::Menu::new();
+    menu_section.append(Some("Preferences"), Some("win.preferences"));
+    menu_section.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+    menu.append_section(None, &menu_section);
 
-    let scroll = ScrolledWindow::builder().vexpand(true).hexpand(true).build();
-    let content = GtkBox::new(Orientation::Vertical, 16);
-    content.set_margin_top(16);
-    content.set_margin_bottom(16);
-    content.set_margin_start(16);
-    content.set_margin_end(16);
+    let menu_button = gtk4::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .menu_model(&menu)
+        .tooltip_text("Main Menu")
+        .build();
+    header.pack_end(&menu_button);
 
-    // Status card
-    let status_frame = GtkBox::new(Orientation::Vertical, 8);
-    status_frame.add_css_class("card");
-    status_frame.set_margin_top(4);
-    status_frame.set_margin_bottom(4);
-    status_frame.set_margin_start(4);
-    status_frame.set_margin_end(4);
+    let cfg = config.lock().clone();
 
-    let status_label = Label::new(Some("Idle"));
-    status_label.add_css_class("title-1");
-    status_label.set_halign(Align::Start);
-    let status_detail = Label::new(Some("Ready to record."));
-    status_detail.set_halign(Align::Start);
-    status_detail.set_wrap(true);
+    // Main content
+    let main_box = GtkBox::new(Orientation::Vertical, 24);
+    main_box.set_halign(Align::Center);
+    main_box.set_valign(Align::Center);
+    main_box.set_vexpand(true);
+    main_box.set_width_request(380);
+    main_box.set_margin_top(24);
+    main_box.set_margin_bottom(32);
+    main_box.set_margin_start(24);
+    main_box.set_margin_end(24);
+
+    // Status block
+    let status_box = GtkBox::new(Orientation::Vertical, 8);
+    status_box.set_halign(Align::Center);
+
+    let status_icon = Image::from_icon_name("media-record-symbolic");
+    status_icon.set_pixel_size(56);
+    status_icon.set_halign(Align::Center);
+    status_icon.add_css_class("dim-label");
+
+    let status_title = Label::new(Some("Ready to record"));
+    status_title.add_css_class("title-2");
+    status_title.set_halign(Align::Center);
+
+    let status_detail = Label::new(Some("Choose what to capture, then press Start."));
     status_detail.add_css_class("dim-label");
-    let session_label = Label::new(Some(&format!(
-        "Session: {} | Backend: ffmpeg",
-        display::session_type()
-    )));
-    session_label.set_halign(Align::Start);
-    session_label.add_css_class("dim-label");
+    status_detail.set_halign(Align::Center);
+    status_detail.set_justify(Justification::Center);
+    status_detail.set_wrap(true);
+    status_detail.set_max_width_chars(48);
 
-    let status_inner = GtkBox::new(Orientation::Vertical, 6);
-    status_inner.set_margin_top(16);
-    status_inner.set_margin_bottom(16);
-    status_inner.set_margin_start(16);
-    status_inner.set_margin_end(16);
-    status_inner.append(&status_label);
-    status_inner.append(&status_detail);
-    status_inner.append(&session_label);
-    status_frame.append(&status_inner);
-    content.append(&status_frame);
+    status_box.append(&status_icon);
+    status_box.append(&status_title);
+    status_box.append(&status_detail);
+    main_box.append(&status_box);
 
-    // Controls
-    let controls = GtkBox::new(Orientation::Horizontal, 8);
-    controls.set_halign(Align::Start);
-    let btn_start = Button::with_label("Start (Ctrl+R)");
-    btn_start.add_css_class("suggested-action");
-    let btn_pause = Button::with_label("Pause (Ctrl+P)");
-    let btn_resume = Button::with_label("Resume (Ctrl+Shift+P)");
-    let btn_stop = Button::with_label("Stop (Ctrl+S)");
-    btn_stop.add_css_class("destructive-action");
-    controls.append(&btn_start);
-    controls.append(&btn_pause);
-    controls.append(&btn_resume);
-    controls.append(&btn_stop);
-    content.append(&controls);
+    // Capture settings
+    let group = adw::PreferencesGroup::new();
 
-    // Settings grid
-    let grid = Grid::builder().row_spacing(10).column_spacing(12).build();
-
-    let mut row = 0;
-    let mode_label = Label::new(Some("Capture mode"));
-    mode_label.set_halign(Align::Start);
     let mode_items: Vec<(&str, &str)> = CaptureMode::all()
         .iter()
         .map(|m| (mode_key(m), m.label()))
         .collect();
-    let (mode_combo, mode_choice) = make_dropdown(&mode_items);
-    let current_mode = config.lock().capture.mode.clone();
-    dropdown_set_id(&mode_combo, &mode_choice, mode_key(&current_mode));
-    grid.attach(&mode_label, 0, row, 1, 1);
-    grid.attach(&mode_combo, 1, row, 1, 1);
-    row += 1;
+    let (mode_row, mode_choice) = combo_row(
+        "Capture mode",
+        &mode_items,
+        mode_key(&cfg.capture.mode),
+    );
+    group.add(&mode_row);
 
-    let display_label = Label::new(Some("Display target"));
-    display_label.set_halign(Align::Start);
-    let mut display_items: Vec<(String, String)> = vec![("auto".to_string(), "Auto / Primary".to_string())];
+    let mut display_items: Vec<(String, String)> = vec![(
+        "auto".to_string(),
+        "Primary display".to_string(),
+    )];
     for d in display::list_displays() {
         display_items.push((d.name.clone(), d.label()));
     }
@@ -167,253 +172,229 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
         .iter()
         .map(|(id, label)| (id.as_str(), label.as_str()))
         .collect();
-    let (display_combo, display_choice) = make_dropdown(&display_refs);
-    dropdown_set_id(&display_combo, &display_choice, "auto");
-    grid.attach(&display_label, 0, row, 1, 1);
-    grid.attach(&display_combo, 1, row, 1, 1);
-    row += 1;
-
-    let region_label = Label::new(Some("Region (x,y,w,h)"));
-    region_label.set_halign(Align::Start);
-    let region_entry = Entry::new();
-    region_entry.set_placeholder_text(Some("e.g. 100,100,1280,720 (X11)"));
-    if let Some(r) = &config.lock().capture.region {
-        region_entry.set_text(r);
+    let current_display = cfg
+        .capture
+        .display_target
+        .clone()
+        .unwrap_or_else(|| "auto".to_string());
+    let (display_row, display_choice) = combo_row("Display", &display_refs, &current_display);
+    if !display_choice.ids.iter().any(|id| id == &current_display) {
+        display_row.set_selected(0);
     }
-    grid.attach(&region_label, 0, row, 1, 1);
-    grid.attach(&region_entry, 1, row, 1, 1);
-    row += 1;
+    group.add(&display_row);
 
-    let app_label = Label::new(Some("App/window target"));
-    app_label.set_halign(Align::Start);
-    let app_entry = Entry::new();
-    app_entry.set_placeholder_text(Some("Window name/class/0xid (X11) or leave for portal picker"));
-    if let Some(a) = &config.lock().capture.app_target {
-        app_entry.set_text(a);
-    }
-    grid.attach(&app_label, 0, row, 1, 1);
-    grid.attach(&app_entry, 1, row, 1, 1);
-    row += 1;
+    let region_row = adw::EntryRow::builder()
+        .title("Region (x, y, width, height)")
+        .text(cfg.capture.region.clone().unwrap_or_default())
+        .build();
+    group.add(&region_row);
 
-    let res_label = Label::new(Some("Resolution"));
-    res_label.set_halign(Align::Start);
-    let (res_combo, res_choice) = make_dropdown(&[
-        ("source", "source"),
-        ("3840x2160", "3840x2160"),
-        ("2560x1440", "2560x1440"),
-        ("1920x1080", "1920x1080"),
-        ("1280x720", "1280x720"),
-    ]);
-    dropdown_set_id(&res_combo, &res_choice, &config.lock().capture.resolution);
-    grid.attach(&res_label, 0, row, 1, 1);
-    grid.attach(&res_combo, 1, row, 1, 1);
-    row += 1;
+    let app_row = adw::EntryRow::builder()
+        .title("Application")
+        .text(cfg.capture.app_target.clone().unwrap_or_default())
+        .build();
+    group.add(&app_row);
 
-    let fps_label = Label::new(Some("FPS"));
-    fps_label.set_halign(Align::Start);
-    let fps_spin = SpinButton::with_range(5.0, 240.0, 1.0);
-    fps_spin.set_value(config.lock().capture.fps as f64);
-    grid.attach(&fps_label, 0, row, 1, 1);
-    grid.attach(&fps_spin, 1, row, 1, 1);
-    row += 1;
+    main_box.append(&group);
 
-    let enc_label = Label::new(Some("Encoder"));
-    enc_label.set_halign(Align::Start);
-    let (enc_combo, enc_choice) = make_dropdown(&[
-        ("auto", "auto"),
-        ("h264", "h264"),
-        ("h264_vaapi", "h264_vaapi"),
-        ("h264_nvenc", "h264_nvenc"),
-        ("vp9", "vp9"),
-        ("av1", "av1"),
-    ]);
-    dropdown_set_id(&enc_combo, &enc_choice, &config.lock().capture.encoder);
-    grid.attach(&enc_label, 0, row, 1, 1);
-    grid.attach(&enc_combo, 1, row, 1, 1);
-    row += 1;
+    // Controls
+    let controls = GtkBox::new(Orientation::Horizontal, 12);
+    controls.set_halign(Align::Center);
 
-    let preset_label = Label::new(Some("Quality preset"));
-    preset_label.set_halign(Align::Start);
-    let (preset_combo, preset_choice) = make_dropdown(&[
-        ("performance", "performance"),
-        ("balanced", "balanced"),
-        ("quality", "quality"),
-        ("lossless", "lossless"),
-    ]);
-    dropdown_set_id(&preset_combo, &preset_choice, &config.lock().capture.preset);
-    grid.attach(&preset_label, 0, row, 1, 1);
-    grid.attach(&preset_combo, 1, row, 1, 1);
-    row += 1;
+    let (btn_start, _start_icon, _start_label) = icon_button(
+        "Start Recording",
+        "media-record-symbolic",
+        &["pill", "suggested-action"],
+    );
 
-    let br_label = Label::new(Some("Bitrate (kbps, 0=auto)"));
-    br_label.set_halign(Align::Start);
-    let br_spin = SpinButton::with_range(0.0, 200000.0, 500.0);
-    br_spin.set_value(config.lock().capture.bitrate_kbps as f64);
-    grid.attach(&br_label, 0, row, 1, 1);
-    grid.attach(&br_spin, 1, row, 1, 1);
-    row += 1;
+    let (btn_pause, pause_icon, pause_label) =
+        icon_button("Pause", "media-playback-pause-symbolic", &["pill"]);
+    btn_pause.set_visible(false);
 
-    let fmt_label = Label::new(Some("Format"));
-    fmt_label.set_halign(Align::Start);
-    let (fmt_combo, fmt_choice) = make_dropdown(&[
-        ("mp4", "mp4"),
-        ("mkv", "mkv"),
-        ("webm", "webm"),
-    ]);
-    dropdown_set_id(&fmt_combo, &fmt_choice, &config.lock().capture.format);
-    grid.attach(&fmt_label, 0, row, 1, 1);
-    grid.attach(&fmt_combo, 1, row, 1, 1);
-    row += 1;
+    let (btn_stop, _stop_icon, _stop_label) = icon_button(
+        "Stop",
+        "media-playback-stop-symbolic",
+        &["pill", "destructive-action"],
+    );
+    btn_stop.set_visible(false);
 
-    let sys_label = Label::new(Some("System audio"));
-    sys_label.set_halign(Align::Start);
-    let sys_switch = Switch::new();
-    sys_switch.set_active(config.lock().audio.system_audio);
-    sys_switch.set_halign(Align::Start);
-    grid.attach(&sys_label, 0, row, 1, 1);
-    grid.attach(&sys_switch, 1, row, 1, 1);
-    row += 1;
+    controls.append(&btn_start);
+    controls.append(&btn_pause);
+    controls.append(&btn_stop);
+    main_box.append(&controls);
 
-    let mic_label = Label::new(Some("Microphone"));
-    mic_label.set_halign(Align::Start);
-    let mic_switch = Switch::new();
-    mic_switch.set_active(config.lock().audio.microphone);
-    mic_switch.set_halign(Align::Start);
-    grid.attach(&mic_label, 0, row, 1, 1);
-    grid.attach(&mic_switch, 1, row, 1, 1);
-    row += 1;
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .hexpand(true)
+        .child(&main_box)
+        .build();
 
-    let out_label = Label::new(Some("Output directory"));
-    out_label.set_halign(Align::Start);
-    let out_entry = Entry::new();
-    out_entry.set_hexpand(true);
-    out_entry.set_text(&config.lock().output.directory);
-    grid.attach(&out_label, 0, row, 1, 1);
-    grid.attach(&out_entry, 1, row, 1, 1);
-    row += 1;
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&scroll));
+    window.set_content(Some(&toolbar));
 
-    let name_label = Label::new(Some("Filename pattern"));
-    name_label.set_halign(Align::Start);
-    let name_entry = Entry::new();
-    name_entry.set_text(&config.lock().output.filename_pattern);
-    grid.attach(&name_label, 0, row, 1, 1);
-    grid.attach(&name_entry, 1, row, 1, 1);
-    row += 1;
-
-    let cursor_label = Label::new(Some("Show cursor"));
-    cursor_label.set_halign(Align::Start);
-    let cursor_switch = Switch::new();
-    cursor_switch.set_active(config.lock().capture.show_cursor);
-    cursor_switch.set_halign(Align::Start);
-    grid.attach(&cursor_label, 0, row, 1, 1);
-    grid.attach(&cursor_switch, 1, row, 1, 1);
-
-    content.append(&grid);
-
-    // Shortcut / help info
-    let help = Label::new(None);
-    help.set_halign(Align::Start);
-    help.set_wrap(true);
-    help.add_css_class("dim-label");
-    let sock = control::control_socket_path();
-    help.set_text(&format!(
-        "Keyboard-first controls:\n\
-         - In app: Ctrl+R toggle, Ctrl+P pause, Ctrl+Shift+P resume, Ctrl+S stop, Ctrl+Q quit\n\
-         - Global/WM: bind your desktop shortcuts to `capture toggle`, `capture start`, `capture stop`, `capture pause`, `capture resume`\n\
-         - Control socket: {}\n\
-         - Wayland capture uses the native xdg-desktop-portal picker. X11 capture uses ffmpeg x11grab.\n\
-         - Pause/resume is implemented via process control (SIGSTOP/SIGCONT) for reliable low-overhead pausing.",
-        sock.display()
-    ));
-    content.append(&help);
-
-    // Save config button
-    let save_row = GtkBox::new(Orientation::Horizontal, 8);
-    let btn_save = Button::with_label("Save settings");
-    let save_status = Label::new(Some(""));
-    save_status.add_css_class("dim-label");
-    save_row.append(&btn_save);
-    save_row.append(&save_status);
-    content.append(&save_row);
-
-    scroll.set_child(Some(&content));
-    root.append(&scroll);
-    window.set_content(Some(&root));
-
-    // Wire actions
-    let state = Rc::new(UiState {
+    let state = Rc::new(MainState {
         manager: manager.clone(),
         config: config.clone(),
-        status_label,
-        status_detail,
-        mode_combo,
+        mode_row,
         mode_choice,
-        display_combo,
+        display_row,
         display_choice,
-        region_entry,
-        app_entry,
-        res_combo,
-        res_choice,
-        fps_spin,
-        enc_combo,
-        enc_choice,
-        preset_combo,
-        preset_choice,
-        br_spin,
-        fmt_combo,
-        fmt_choice,
-        sys_switch,
-        mic_switch,
-        out_entry,
-        name_entry,
-        cursor_switch,
-        save_status,
+        region_row,
+        app_row,
+        status_icon,
+        status_title,
+        status_detail,
+        btn_start,
+        btn_pause,
+        pause_icon,
+        pause_label,
+        btn_stop,
+        last_error: RefCell::new(None),
     });
+    state.update_target_visibility();
 
+    // Main window actions
+    {
+        let prefs_window: Rc<RefCell<Option<adw::PreferencesWindow>>> = Rc::new(RefCell::new(None));
+        let action = gio::SimpleAction::new("preferences", None);
+        {
+            let window_weak = window.downgrade();
+            let config = config.clone();
+            let prefs_window = prefs_window.clone();
+            action.connect_activate(move |_, _| {
+                if let Some(win) = prefs_window.borrow().as_ref() {
+                    win.present();
+                    return;
+                }
+                let parent = window_weak.upgrade();
+                let win = preferences::build(parent.as_ref(), config.clone());
+                win.present();
+                let slot = prefs_window.clone();
+                win.connect_close_request(move |_| {
+                    // Drop our reference on close so the next open starts fresh.
+                    let _ = slot.borrow_mut().take();
+                    glib::Propagation::Proceed
+                });
+                *prefs_window.borrow_mut() = Some(win);
+            });
+        }
+        window.add_action(&action);
+    }
+    {
+        let action = gio::SimpleAction::new("shortcuts", None);
+        let window_weak = window.downgrade();
+        let config = config.clone();
+        action.connect_activate(move |_, _| {
+            if let Some(parent) = window_weak.upgrade() {
+                let cfg = config.lock().clone();
+                preferences::show_shortcuts(&parent, &cfg);
+            }
+        });
+        window.add_action(&action);
+    }
+
+    // Main window settings bindings
     {
         let s = state.clone();
-        btn_start.connect_clicked(move |_| {
-            s.sync_config_from_ui();
-            let cfg = s.config.lock().clone();
-            s.set_status("Starting...", "Requesting capture source / opening portal picker...");
-            // Run on main thread: portal dialog is modal anyway; keeps code simple and GTK-safe.
-            match s.manager.start(&cfg) {
-                Ok(path) => s.set_status("Recording", &format!("Output: {}", path.display())),
-                Err(e) => s.set_status("Failed", &format!("{e}")),
+        state.mode_row.clone().connect_selected_notify(move |row| {
+            let current = s.config.lock().capture.mode.clone();
+            if let Some(id) = choice_id(row, &s.mode_choice) {
+                let mode = mode_from_key(&id);
+                if mode != current {
+                    s.config.lock().capture.mode = mode;
+                    s.update_target_visibility();
+                    save_config(&s.config);
+                }
             }
         });
     }
     {
         let s = state.clone();
-        btn_stop.connect_clicked(move |_| match s.manager.stop() {
-            Ok(Some(path)) => s.set_status("Idle", &format!("Saved: {}", path.display())),
-            Ok(None) => s.set_status("Idle", "Stopped."),
-            Err(e) => s.set_status("Error", &format!("{e}")),
+        state
+            .display_row
+            .clone()
+            .connect_selected_notify(move |row| {
+                if let Some(id) = choice_id(row, &s.display_choice) {
+                    s.config.lock().capture.display_target = if id == "auto" { None } else { Some(id) };
+                    save_config(&s.config);
+                }
+            });
+    }
+    {
+        let s = state.clone();
+        state.region_row.clone().connect_changed(move |row| {
+            let text = row.text().to_string();
+            s.config.lock().capture.region = if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            };
+            save_config(&s.config);
         });
     }
     {
         let s = state.clone();
-        btn_pause.connect_clicked(move |_| match s.manager.pause() {
-            Ok(()) => s.set_status("Paused", "Recording paused."),
-            Err(e) => s.set_status("Error", &format!("{e}")),
+        state.app_row.clone().connect_changed(move |row| {
+            let text = row.text().to_string();
+            s.config.lock().capture.app_target = if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            };
+            save_config(&s.config);
+        });
+    }
+
+    // Control buttons
+    {
+        let s = state.clone();
+        state.btn_start.clone().connect_clicked(move |_| {
+            s.status_icon.set_icon_name(Some("content-loading-symbolic"));
+            s.status_icon.remove_css_class("error");
+            s.status_icon.add_css_class("dim-label");
+            s.status_title.set_text("Starting…");
+            s.status_detail.set_text("Choose a screen or window to share.");
+            let cfg = s.config.lock().clone();
+            match s.manager.start(&cfg) {
+                Ok(_) => {
+                    *s.last_error.borrow_mut() = None;
+                    s.refresh();
+                }
+                Err(e) => {
+                    tracing::warn!("failed to start recording: {e}");
+                    let msg = format_start_error(&e);
+                    *s.last_error.borrow_mut() = Some(msg.clone());
+                    s.set_icon("dialog-warning-symbolic", "error");
+                    s.status_title.set_text("Could not start recording");
+                    s.status_detail.set_text(&msg);
+                }
+            }
         });
     }
     {
         let s = state.clone();
-        btn_resume.connect_clicked(move |_| match s.manager.resume() {
-            Ok(()) => s.set_status("Recording", "Recording resumed."),
-            Err(e) => s.set_status("Error", &format!("{e}")),
+        state.btn_pause.clone().connect_clicked(move |_| {
+            let paused = s.manager.status().state == RecordingState::Paused;
+            let result = if paused {
+                s.manager.resume()
+            } else {
+                s.manager.pause()
+            };
+            match result {
+                Ok(()) => s.refresh(),
+                Err(e) => s.status_detail.set_text(&format!("{e}")),
+            }
         });
     }
     {
         let s = state.clone();
-        btn_save.connect_clicked(move |_| {
-            s.sync_config_from_ui();
-            match s.config.lock().save() {
-                Ok(path) => s
-                    .save_status
-                    .set_text(&format!("Saved: {}", path.display())),
-                Err(e) => s.save_status.set_text(&format!("Save failed: {e}")),
+        state.btn_stop.clone().connect_clicked(move |_| {
+            match s.manager.stop() {
+                Ok(_) => s.refresh(),
+                Err(e) => s.status_detail.set_text(&format!("{e}")),
             }
         });
     }
@@ -428,42 +409,41 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
             let ctrl = modifier.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = modifier.contains(gdk::ModifierType::SHIFT_MASK);
             if ctrl && !shift && key == gdk::Key::r {
-                s.sync_config_from_ui();
                 let cfg = s.config.lock().clone();
-                let st = s.manager.status().state;
                 match s.manager.toggle(&cfg) {
-                    Ok(crate::backend::ffmpeg::ToggleResult::Started(p)) => {
-                        s.set_status("Recording", &format!("Output: {}", p.display()))
+                    Ok(ToggleResult::Started(_)) | Ok(ToggleResult::Stopped(_)) => {
+                        *s.last_error.borrow_mut() = None;
+                        s.refresh();
                     }
-                    Ok(crate::backend::ffmpeg::ToggleResult::Stopped(Some(p))) => {
-                        s.set_status("Idle", &format!("Saved: {}", p.display()))
+                    Err(e) => {
+                        let st = s.manager.status().state;
+                        let msg = format_start_error(&e);
+                        *s.last_error.borrow_mut() = Some(msg.clone());
+                        s.status_title.set_text("Could not start recording");
+                        s.set_icon("dialog-warning-symbolic", "error");
+                        s.status_detail.set_text(&format!("{msg} (state: {st})"));
                     }
-                    Ok(crate::backend::ffmpeg::ToggleResult::Stopped(None)) => {
-                        s.set_status("Idle", "Stopped.")
-                    }
-                    Err(e) => s.set_status("Error", &format!("{} (state was {})", e, st)),
                 }
                 return glib::Propagation::Stop;
             }
             if ctrl && !shift && key == gdk::Key::p {
                 match s.manager.pause() {
-                    Ok(()) => s.set_status("Paused", "Recording paused."),
-                    Err(e) => s.set_status("Error", &format!("{e}")),
+                    Ok(()) => s.refresh(),
+                    Err(e) => s.status_detail.set_text(&format!("{e}")),
                 }
                 return glib::Propagation::Stop;
             }
             if ctrl && shift && (key == gdk::Key::P || key == gdk::Key::p) {
                 match s.manager.resume() {
-                    Ok(()) => s.set_status("Recording", "Recording resumed."),
-                    Err(e) => s.set_status("Error", &format!("{e}")),
+                    Ok(()) => s.refresh(),
+                    Err(e) => s.status_detail.set_text(&format!("{e}")),
                 }
                 return glib::Propagation::Stop;
             }
             if ctrl && !shift && key == gdk::Key::s {
                 match s.manager.stop() {
-                    Ok(Some(p)) => s.set_status("Idle", &format!("Saved: {}", p.display())),
-                    Ok(None) => s.set_status("Idle", "Stopped."),
-                    Err(e) => s.set_status("Error", &format!("{e}")),
+                    Ok(_) => s.refresh(),
+                    Err(e) => s.status_detail.set_text(&format!("{e}")),
                 }
                 return glib::Propagation::Stop;
             }
@@ -482,20 +462,7 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
     {
         let s = state.clone();
         glib::timeout_add_local(Duration::from_millis(500), move || {
-            let st = s.manager.status();
-            let detail = match (&st.output_path, &st.message) {
-                (Some(p), Some(m)) => format!("{m}\n{p}"),
-                (Some(p), None) => p.clone(),
-                (None, Some(m)) => m.clone(),
-                (None, None) => "Ready to record.".to_string(),
-            };
-            let elapsed = if st.elapsed_seconds > 0 {
-                format!(" | {}s", st.elapsed_seconds)
-            } else {
-                String::new()
-            };
-            s.status_label.set_text(&format!("{}{}", st.state, elapsed));
-            s.status_detail.set_text(&detail);
+            s.refresh();
             glib::ControlFlow::Continue
         });
     }
@@ -514,80 +481,195 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
     window.present();
 }
 
-struct UiState {
+struct MainState {
     manager: Arc<RecorderManager>,
     config: Arc<Mutex<AppConfig>>,
-    status_label: Label,
-    status_detail: Label,
-    mode_combo: DropDown,
+    mode_row: adw::ComboRow,
     mode_choice: Choice,
-    display_combo: DropDown,
+    display_row: adw::ComboRow,
     display_choice: Choice,
-    region_entry: Entry,
-    app_entry: Entry,
-    res_combo: DropDown,
-    res_choice: Choice,
-    fps_spin: SpinButton,
-    enc_combo: DropDown,
-    enc_choice: Choice,
-    preset_combo: DropDown,
-    preset_choice: Choice,
-    br_spin: SpinButton,
-    fmt_combo: DropDown,
-    fmt_choice: Choice,
-    sys_switch: Switch,
-    mic_switch: Switch,
-    out_entry: Entry,
-    name_entry: Entry,
-    cursor_switch: Switch,
-    save_status: Label,
+    region_row: adw::EntryRow,
+    app_row: adw::EntryRow,
+    status_icon: Image,
+    status_title: Label,
+    status_detail: Label,
+    btn_start: Button,
+    btn_pause: Button,
+    pause_icon: Image,
+    pause_label: Label,
+    btn_stop: Button,
+    last_error: RefCell<Option<String>>,
 }
 
-impl UiState {
-    fn set_status(&self, title: &str, detail: &str) {
-        self.status_label.set_text(title);
-        self.status_detail.set_text(detail);
+impl MainState {
+    fn current_mode(&self) -> CaptureMode {
+        self.config.lock().capture.mode.clone()
     }
 
-    fn sync_config_from_ui(&self) {
-        let mut cfg = self.config.lock();
-        if let Some(id) = dropdown_selected_id(&self.mode_combo, &self.mode_choice) {
-            cfg.capture.mode = mode_from_key(&id);
-        }
-        if let Some(id) = dropdown_selected_id(&self.display_combo, &self.display_choice) {
-            if id == "auto" {
-                cfg.capture.display_target = None;
-            } else {
-                cfg.capture.display_target = Some(id);
+    fn update_target_visibility(&self) {
+        let mode = self.current_mode();
+        self.display_row
+            .set_visible(matches!(mode, CaptureMode::Display));
+        self.region_row
+            .set_visible(matches!(mode, CaptureMode::Region));
+        self.app_row.set_visible(matches!(
+            mode,
+            CaptureMode::Application | CaptureMode::Applications
+        ));
+    }
+
+    fn set_icon(&self, name: &str, class: &str) {
+        self.status_icon.set_icon_name(Some(name));
+        self.status_icon.remove_css_class("dim-label");
+        self.status_icon.remove_css_class("error");
+        self.status_icon.add_css_class(class);
+    }
+
+    fn refresh(&self) {
+        let st = self.manager.status();
+        let elapsed = format_elapsed(st.elapsed_seconds);
+
+        match st.state {
+            RecordingState::Idle => {
+                let saved = st
+                    .message
+                    .as_deref()
+                    .map(|m| {
+                        m.starts_with("Recording saved") || m.starts_with("Recording finished")
+                    })
+                    .unwrap_or(false);
+                let err = self.last_error.borrow().clone();
+                if !saved {
+                    if let Some(msg) = err {
+                        self.set_icon("dialog-warning-symbolic", "error");
+                        self.status_title.set_text("Could not start recording");
+                        self.status_detail.set_text(&msg);
+                    } else {
+                        self.set_icon("media-record-symbolic", "dim-label");
+                        self.status_title.set_text("Ready to record");
+                        self.status_detail
+                            .set_text("Choose what to capture, then press Start.");
+                    }
+                } else {
+                    self.set_icon("media-record-symbolic", "dim-label");
+                    self.status_title.set_text("Ready to record");
+                    match st.output_path.as_deref() {
+                        Some(path) => self.status_detail.set_text(&format!("Saved to {path}")),
+                        None => self
+                            .status_detail
+                            .set_text("Choose what to capture, then press Start."),
+                    }
+                }
+            }
+            RecordingState::Starting => {
+                self.set_icon("content-loading-symbolic", "dim-label");
+                self.status_title.set_text("Starting…");
+                self.status_detail
+                    .set_text(st.message.as_deref().unwrap_or("Preparing capture."));
+            }
+            RecordingState::Recording => {
+                self.set_icon("media-record-symbolic", "error");
+                self.status_title.set_text(&format!("Recording  {elapsed}"));
+                let detail = st
+                    .output_path
+                    .clone()
+                    .or_else(|| st.message.clone())
+                    .unwrap_or_default();
+                self.status_detail.set_text(&detail);
+            }
+            RecordingState::Paused => {
+                self.set_icon("media-playback-pause-symbolic", "dim-label");
+                self.status_title.set_text(&format!("Paused  {elapsed}"));
+                let detail = st
+                    .output_path
+                    .clone()
+                    .unwrap_or_else(|| "Recording is paused.".to_string());
+                self.status_detail.set_text(&detail);
+            }
+            RecordingState::Stopping => {
+                self.set_icon("content-loading-symbolic", "dim-label");
+                self.status_title.set_text("Saving recording…");
+                self.status_detail.set_text("Finishing up.");
+            }
+            RecordingState::Failed => {
+                self.set_icon("dialog-warning-symbolic", "error");
+                self.status_title.set_text("Recording failed");
+                self.status_detail
+                    .set_text(st.message.as_deref().unwrap_or("Something went wrong."));
             }
         }
-        let region = self.region_entry.text().to_string();
-        cfg.capture.region = if region.trim().is_empty() {
-            None
+
+        let start_visible = matches!(st.state, RecordingState::Idle | RecordingState::Failed);
+        let paused = st.state == RecordingState::Paused;
+        let recording = st.state == RecordingState::Recording;
+        let stop_visible = matches!(
+            st.state,
+            RecordingState::Recording
+                | RecordingState::Paused
+                | RecordingState::Starting
+                | RecordingState::Stopping
+        );
+
+        self.btn_start.set_visible(start_visible);
+        self.btn_pause.set_visible(paused || recording);
+        self.pause_label.set_text(if paused { "Resume" } else { "Pause" });
+        self.pause_icon.set_icon_name(Some(if paused {
+            "media-playback-start-symbolic"
         } else {
-            Some(region)
-        };
-        let app = self.app_entry.text().to_string();
-        cfg.capture.app_target = if app.trim().is_empty() { None } else { Some(app) };
-        if let Some(id) = dropdown_selected_id(&self.res_combo, &self.res_choice) {
-            cfg.capture.resolution = id;
-        }
-        cfg.capture.fps = self.fps_spin.value() as u32;
-        if let Some(id) = dropdown_selected_id(&self.enc_combo, &self.enc_choice) {
-            cfg.capture.encoder = id;
-        }
-        if let Some(id) = dropdown_selected_id(&self.preset_combo, &self.preset_choice) {
-            cfg.capture.preset = id;
-        }
-        cfg.capture.bitrate_kbps = self.br_spin.value() as u32;
-        if let Some(id) = dropdown_selected_id(&self.fmt_combo, &self.fmt_choice) {
-            cfg.capture.format = id;
-        }
-        cfg.audio.system_audio = self.sys_switch.is_active();
-        cfg.audio.microphone = self.mic_switch.is_active();
-        cfg.output.directory = self.out_entry.text().to_string();
-        cfg.output.filename_pattern = self.name_entry.text().to_string();
-        cfg.capture.show_cursor = self.cursor_switch.is_active();
+            "media-playback-pause-symbolic"
+        }));
+        self.btn_stop.set_visible(stop_visible);
+
+        // These rows only matter while idle; lock them during capture.
+        let editable = matches!(st.state, RecordingState::Idle | RecordingState::Failed);
+        self.mode_row.set_sensitive(editable);
+        self.display_row.set_sensitive(editable);
+        self.region_row.set_sensitive(editable);
+        self.app_row.set_sensitive(editable);
+    }
+}
+
+fn format_start_error(err: &anyhow::Error) -> String {
+    let msg = format!("{err:#}");
+    let lower = msg.to_lowercase();
+    if lower.contains("portal") || lower.contains("screencast") || lower.contains("cancelled") {
+        return format!(
+            "{msg}
+
+On Wayland, screen recording needs the desktop portal (xdg-desktop-portal and a backend like xdg-desktop-portal-hyprland)."
+        );
+    }
+    if lower.contains("ffmpeg") {
+        return format!("{msg}
+
+Check that ffmpeg is installed and supports the selected encoder.");
+    }
+    msg
+}
+
+fn icon_button(label: &str, icon_name: &str, css: &[&str]) -> (Button, Image, Label) {
+    let button = Button::new();
+    let content = GtkBox::new(Orientation::Horizontal, 6);
+    content.set_halign(Align::Center);
+    let icon = Image::from_icon_name(icon_name);
+    let text = Label::new(Some(label));
+    content.append(&icon);
+    content.append(&text);
+    button.set_child(Some(&content));
+    for class in css {
+        button.add_css_class(class);
+    }
+    (button, icon, text)
+}
+
+fn format_elapsed(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
     }
 }
 

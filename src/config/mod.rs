@@ -158,7 +158,8 @@ impl Default for OutputConfig {
             .unwrap_or_else(|| {
                 let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
                 PathBuf::from(home).join("Videos")
-            });
+            })
+            .join("capture");
         Self {
             directory: dir.to_string_lossy().to_string(),
             filename_pattern: "capture-%Y%m%d-%H%M%S".to_string(),

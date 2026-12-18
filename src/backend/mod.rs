@@ -63,20 +63,20 @@ impl RecorderManager {
         let mut portal_node = None;
 
         if session == display::SessionType::Wayland {
-            // On Wayland, use the portal to get a PipeWire node.
-            // This will show the native picker dialog.
-            // We must drop the lock while waiting for user interaction? But we hold it.
-            // To avoid blocking status reads too badly, we accept this (status will show Starting shortly).
-            // Better: set starting state before. But recorder does it inside start.
-            drop(inner);
-            let portal = portal::request_screencast_blocking(&config.capture.mode, config.capture.show_cursor)?;
-            portal_node = Some(portal.node_id);
-            inner = self.inner.lock();
-            // Re-check state
-            if !inner.recorder.status().state.can_start() {
-                return Err(anyhow!("recorder became busy while waiting for portal"));
+            // Use portal only when ffmpeg can consume the PipeWire node.
+            // If ffmpeg lacks pipewire support, fall back to wf-recorder (no portal)
+            // or return a clear error from plan building.
+            if crate::backend::ffmpeg::ffmpeg_supports_pipewire() {
+                drop(inner);
+                let portal = portal::request_screencast_blocking(&config.capture.mode, config.capture.show_cursor)?;
+                portal_node = Some(portal.node_id);
+                inner = self.inner.lock();
+                // Re-check state
+                if !inner.recorder.status().state.can_start() {
+                    return Err(anyhow!("recorder became busy while waiting for portal"));
+                }
+                inner.portal_capture = Some(portal);
             }
-            inner.portal_capture = Some(portal);
         }
 
         let result = inner.recorder.start(config, portal_node);

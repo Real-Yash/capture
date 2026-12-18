@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Capture
+Comment=Record your screen
+Exec=capture ui
+Icon=media-record-symbolic
+Terminal=false
+Categories=AudioVideo;Recorder;GTK;
+Keywords=screen;record;recorder;video;capture;
+StartupNotify=true

@@ -4,7 +4,7 @@ use crate::backend::state::{RecordingState, RecordingStatus};
 use crate::config::{AppConfig, CaptureMode};
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -23,6 +23,7 @@ struct Inner {
     output_path: Option<PathBuf>,
     /// For portal sessions we may need to keep a node id around; stored as metadata.
     portal_node_id: Option<u32>,
+    stderr_tail: Arc<Mutex<String>>,
 }
 
 impl Default for FfmpegRecorder {
@@ -42,6 +43,7 @@ impl FfmpegRecorder {
                 pause_started: None,
                 output_path: None,
                 portal_node_id: None,
+                stderr_tail: Arc::new(Mutex::new(String::new())),
             })),
         }
     }
@@ -67,8 +69,14 @@ impl FfmpegRecorder {
                             inner.status.state = RecordingState::Idle;
                             inner.status.message = Some("Recording finished".to_string());
                         } else {
+                            let tail = tail_snippet(&inner.stderr_tail.lock());
+                            let msg = if tail.is_empty() {
+                                format!("ffmpeg exited with {exit}")
+                            } else {
+                                format!("ffmpeg exited with {exit}: {tail}")
+                            };
                             inner.status.state = RecordingState::Failed;
-                            inner.status.message = Some(format!("ffmpeg exited with {exit}"));
+                            inner.status.message = Some(msg);
                         }
                         inner.child = None;
                         inner.pause_started = None;
@@ -97,7 +105,7 @@ impl FfmpegRecorder {
         let result = (|| {
             let output_path = config.resolve_output_path()?;
             let plan = build_ffmpeg_plan(config, portal_node, &output_path)?;
-            tracing::info!("ffmpeg command: {:?}", plan.display_cmd());
+            tracing::info!("ffmpeg command: {}", plan.display_cmd());
 
             let mut cmd = Command::new(&plan.program);
             cmd.args(&plan.args);
@@ -105,9 +113,20 @@ impl FfmpegRecorder {
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
 
-            let child = cmd
+            let mut child = cmd
                 .spawn()
                 .map_err(|e| anyhow!("failed to start ffmpeg: {e}"))?;
+            let stderr_tail = inner.stderr_tail.clone();
+            {
+                let mut buf = stderr_tail.lock();
+                buf.clear();
+            }
+            if let Some(stderr) = child.stderr.take() {
+                spawn_drain(stderr, stderr_tail.clone());
+            }
+            if let Some(stdout) = child.stdout.take() {
+                spawn_drain(stdout, stderr_tail);
+            }
             Ok::<(PathBuf, Child), anyhow::Error>((output_path, child))
         })();
 
@@ -192,17 +211,13 @@ impl FfmpegRecorder {
         if let Some(child) = inner.child.as_mut() {
             let pid = child.id() as i32;
             unsafe { libc::kill(pid, libc::SIGCONT); }
-            // Ask ffmpeg to quit gracefully by writing 'q' to stdin.
-            let mut sent_q = false;
+            // Ask ffmpeg to quit gracefully by writing 'q' to stdin (works for ffmpeg).
+            // Also send SIGINT, which wf-recorder and ffmpeg both handle gracefully.
             if let Some(stdin) = child.stdin.as_mut() {
-                if stdin.write_all(b"q\n").is_ok() {
-                    let _ = stdin.flush();
-                    sent_q = true;
-                }
+                let _ = stdin.write_all(b"q\n");
+                let _ = stdin.flush();
             }
-            if !sent_q {
-                unsafe { libc::kill(pid, libc::SIGINT); }
-            }
+            unsafe { libc::kill(pid, libc::SIGINT); }
             // Wait for finalize (bounded).
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -243,6 +258,48 @@ impl FfmpegRecorder {
 
 }
 
+fn spawn_drain<R: Read + Send + 'static>(mut reader: R, tail: Arc<Mutex<String>>) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    let mut t = tail.lock();
+                    t.push_str(&chunk);
+                    // keep the tail bounded
+                    let len = t.len();
+                    if len > 8000 {
+                        let start = len - 4000;
+                        // find a char boundary
+                        let mut s = start;
+                        while s < len && !t.is_char_boundary(s) { s += 1; }
+                        *t = t[s..].to_string();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn tail_snippet(s: &str) -> String {
+    let s = s.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    // take last meaningful lines
+    let lines: Vec<&str> = s.lines().rev().take(6).collect();
+    let out: Vec<&str> = lines.into_iter().rev().collect();
+    let joined = out.join(" | ");
+    if joined.len() > 500 {
+        joined[joined.len()-500..].to_string()
+    } else {
+        joined
+    }
+}
+
 #[derive(Debug)]
 pub enum ToggleResult {
     Started(PathBuf),
@@ -267,14 +324,25 @@ impl FfmpegPlan {
 }
 
 pub fn build_ffmpeg_plan(config: &AppConfig, portal_node: Option<u32>, output: &PathBuf) -> Result<FfmpegPlan> {
+    let session = display::session_type();
+
+    // Wayland fallback: if ffmpeg lacks pipewire support, use wf-recorder when available.
+    if session == SessionType::Wayland && !ffmpeg_supports_pipewire() {
+        if which::which("wf-recorder").is_ok() {
+            return build_wf_recorder_plan(config, output);
+        }
+        return Err(anyhow!(
+            "Your ffmpeg build does not support PipeWire capture (-f pipewire), and wf-recorder is not installed. \
+             On Wayland this is required. Install wf-recorder (`sudo pacman -S wf-recorder`) or use an ffmpeg build with PipeWire support."
+        ));
+    }
+
     let program = "ffmpeg".to_string();
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(), "warning".into(),
         "-y".into(),
     ];
-
-    let session = display::session_type();
 
     // Video input
     match session {
@@ -344,8 +412,13 @@ pub fn build_ffmpeg_plan(config: &AppConfig, portal_node: Option<u32>, output: &
 fn build_wayland_video_input(args: &mut Vec<String>, config: &AppConfig, portal_node: Option<u32>) -> Result<()> {
     // On Wayland we rely on the portal/PipeWire source.
     // If a portal node was provided, capture it via ffmpeg's pipewire demuxer.
-    // Otherwise, try to capture the default pipewire source (node 0 / default) which may work in some setups,
-    // but generally the portal node is required.
+    if !ffmpeg_supports_pipewire() {
+        return Err(anyhow!(
+            "Your ffmpeg build does not support PipeWire capture (-f pipewire). \
+             On Wayland this is required. Install an ffmpeg build with PipeWire support \
+             (on Arch: the 'ffmpeg' package usually includes it; if you use a custom build, enable --enable-libpipewire)."
+        ));
+    }
     let fps = config.capture.fps.max(1).to_string();
     args.push("-f".into()); args.push("pipewire".into());
     args.push("-framerate".into()); args.push(fps);
@@ -353,15 +426,88 @@ fn build_wayland_video_input(args: &mut Vec<String>, config: &AppConfig, portal_
     if let Some(node) = portal_node {
         args.push("-i".into()); args.push(node.to_string());
     } else {
-        // Best-effort fallback: use default source. This may fail if no node is exposed.
-        // Also try using the screen capture via xdg-desktop-portal through gst pipewiresrc is not here; we use ffmpeg.
-        // We pass "default" which ffmpeg pipewire device may interpret; if not, user needs portal flow.
         args.push("-i".into()); args.push("default".into());
     }
     // Note: for region/display selection on Wayland, the portal session defines the source.
     // The mode is honored by how the portal session is created (see portal module).
     let _ = config;
     Ok(())
+}
+
+pub fn ffmpeg_supports_pipewire() -> bool {
+    std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-demuxers"])
+        .output()
+        .ok()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let e = String::from_utf8_lossy(&o.stderr);
+            s.contains("pipewire") || e.contains("pipewire")
+        })
+        .unwrap_or(false)
+}
+
+fn build_wf_recorder_plan(config: &AppConfig, output: &PathBuf) -> Result<FfmpegPlan> {
+    let mut args: Vec<String> = Vec::new();
+    args.push("-f".into());
+    args.push(output.to_string_lossy().to_string());
+    args.push("-r".into());
+    args.push(config.capture.fps.max(1).to_string());
+
+    // geometry / output selection is limited without portal; best-effort.
+    if let Some(region) = &config.capture.region {
+        let r = region.trim();
+        if !r.is_empty() {
+            // wf-recorder expects "x,y WxH"
+            let normalized = if let Some(g) = parse_region(r) {
+                format!("{},{} {}x{}", g.x, g.y, g.width, g.height)
+            } else {
+                r.to_string()
+            };
+            args.push("-g".into());
+            args.push(normalized);
+        }
+    } else if let Some(display) = &config.capture.display_target {
+        if !display.trim().is_empty() && display != "auto" {
+            args.push("-o".into());
+            args.push(display.clone());
+        }
+    }
+
+    if !config.capture.show_cursor {
+        // wf-recorder has no stable flag across versions; omit.
+    }
+
+    // Audio: default device when enabled.
+    if config.audio.system_audio || config.audio.microphone {
+        if config.audio.system_audio {
+            if let Some(src) = audio::resolve_system_source(&config.audio.system_source) {
+                args.push(format!("--audio={src}"));
+            } else {
+                args.push("--audio".into());
+            }
+        } else if config.audio.microphone {
+            if let Some(src) = audio::resolve_mic_source(&config.audio.mic_source) {
+                args.push(format!("--audio={src}"));
+            } else {
+                args.push("--audio".into());
+            }
+        }
+    }
+
+    // codec hint
+    match config.capture.encoder.as_str() {
+        "h264_vaapi" => { args.push("-c".into()); args.push("h264_vaapi".into()); }
+        "h264" => { args.push("-c".into()); args.push("libx264".into()); }
+        "vp9" => { /* let wf-recorder pick */ }
+        "av1" => { /* let wf-recorder pick */ }
+        _ => {}
+    }
+
+    Ok(FfmpegPlan {
+        program: "wf-recorder".to_string(),
+        args,
+    })
 }
 
 fn build_x11_video_input(args: &mut Vec<String>, config: &AppConfig) -> Result<()> {
