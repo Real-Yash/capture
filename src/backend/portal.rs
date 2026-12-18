@@ -7,8 +7,6 @@ use std::sync::mpsc;
 pub struct PortalCapture {
     /// PipeWire node ID to feed to ffmpeg.
     pub node_id: u32,
-    /// Restore token for future sessions (if provided by portal).
-    pub restore_token: Option<String>,
     /// Hold this guard; dropping it closes the portal session.
     _guard: PortalSessionGuard,
 }
@@ -32,7 +30,7 @@ impl Drop for PortalSessionGuard {
 ///
 /// The returned `PortalCapture` keeps the portal session alive; hold it until recording stops.
 pub fn request_screencast_blocking(mode: &CaptureMode, show_cursor: bool) -> Result<PortalCapture> {
-    let (result_tx, result_rx) = mpsc::channel::<Result<(u32, Option<String>, mpsc::Sender<()>)>>();
+    let (result_tx, result_rx) = mpsc::channel::<Result<(u32, mpsc::Sender<()>)>>();
     let mode = mode.clone();
     let show_cursor = show_cursor;
 
@@ -79,10 +77,9 @@ pub fn request_screencast_blocking(mode: &CaptureMode, show_cursor: bool) -> Res
                 let streams = response.streams();
                 let stream = streams.first().ok_or_else(|| anyhow!("portal returned no streams (nothing was selected)"))?;
                 let node_id = stream.pipe_wire_node_id();
-                let restore_token = response.restore_token().map(|s| s.to_string());
 
                 let (stop_tx, stop_rx) = mpsc::channel::<()>();
-                let _ = result_tx.send(Ok((node_id, restore_token, stop_tx)));
+                let _ = result_tx.send(Ok((node_id, stop_tx)));
 
                 // Keep session alive until stop requested.
                 let _keep_screencast = screencast;
@@ -98,33 +95,16 @@ pub fn request_screencast_blocking(mode: &CaptureMode, show_cursor: bool) -> Res
         });
     });
 
-    let (node_id, restore_token, stop_tx) = result_rx
+    let (node_id, stop_tx) = result_rx
         .recv()
         .context("portal request thread exited unexpectedly")??;
 
     Ok(PortalCapture {
         node_id,
-        restore_token,
-        _guard: PortalSessionGuard { stop_tx: Some(stop_tx) },
+        _guard: PortalSessionGuard {
+            stop_tx: Some(stop_tx),
+        },
     })
 }
 
-pub fn is_portal_available() -> bool {
-    std::env::var("XDG_SESSION_TYPE").unwrap_or_default().to_lowercase() == "wayland"
-        || std::env::var("WAYLAND_DISPLAY").is_ok()
-}
 
-/// Describe how a capture mode maps to portal behavior (for UI/help text).
-pub fn mode_note(mode: &CaptureMode) -> &'static str {
-    match mode {
-        CaptureMode::Fullscreen | CaptureMode::AllDisplays | CaptureMode::Display | CaptureMode::Workspace => {
-            "On Wayland, your compositor's portal picker will be shown to select a screen/workspace."
-        }
-        CaptureMode::Application | CaptureMode::Applications => {
-            "On Wayland, your compositor's portal picker will be shown to select one or more windows."
-        }
-        CaptureMode::Region => {
-            "On Wayland, select a screen in the portal picker; for pixel-perfect region use X11 or a compositor region tool."
-        }
-    }
-}

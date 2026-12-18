@@ -2,19 +2,13 @@ use crate::backend::audio;
 use crate::backend::display::{self, DisplayInfo, SessionType};
 use crate::backend::state::{RecordingState, RecordingStatus};
 use crate::config::{AppConfig, CaptureMode};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-#[derive(Debug, Clone)]
-pub struct RecordingHandle {
-    pub output_path: PathBuf,
-    pub started_at: Instant,
-}
 
 pub struct FfmpegRecorder {
     inner: Arc<Mutex<Inner>>,
@@ -29,8 +23,6 @@ struct Inner {
     output_path: Option<PathBuf>,
     /// For portal sessions we may need to keep a node id around; stored as metadata.
     portal_node_id: Option<u32>,
-    /// keep restore token / session info as string for debugging
-    portal_restore_token: Option<String>,
 }
 
 impl Default for FfmpegRecorder {
@@ -50,7 +42,6 @@ impl FfmpegRecorder {
                 pause_started: None,
                 output_path: None,
                 portal_node_id: None,
-                portal_restore_token: None,
             })),
         }
     }
@@ -103,18 +94,25 @@ impl FfmpegRecorder {
         inner.status.message = Some("Starting recorder...".to_string());
         inner.portal_node_id = portal_node;
 
-        let output_path = config.resolve_output_path()?;
-        let plan = build_ffmpeg_plan(config, portal_node, &output_path)?;
-        tracing::info!("ffmpeg command: {:?}", plan.display_cmd());
+        let result = (|| {
+            let output_path = config.resolve_output_path()?;
+            let plan = build_ffmpeg_plan(config, portal_node, &output_path)?;
+            tracing::info!("ffmpeg command: {:?}", plan.display_cmd());
 
-        let mut cmd = Command::new(&plan.program);
-        cmd.args(&plan.args);
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+            let mut cmd = Command::new(&plan.program);
+            cmd.args(&plan.args);
+            cmd.stdin(Stdio::piped());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
 
-        match cmd.spawn() {
-            Ok(child) => {
+            let child = cmd
+                .spawn()
+                .map_err(|e| anyhow!("failed to start ffmpeg: {e}"))?;
+            Ok::<(PathBuf, Child), anyhow::Error>((output_path, child))
+        })();
+
+        match result {
+            Ok((output_path, child)) => {
                 inner.started_at = Some(Instant::now());
                 inner.paused_accum = Duration::ZERO;
                 inner.pause_started = None;
@@ -132,8 +130,14 @@ impl FfmpegRecorder {
             }
             Err(e) => {
                 inner.status.state = RecordingState::Failed;
-                inner.status.message = Some(format!("Failed to start ffmpeg: {e}"));
-                Err(anyhow!("failed to start ffmpeg: {e}"))
+                inner.status.message = Some(format!("Failed to start: {e}"));
+                inner.child = None;
+                inner.output_path = None;
+                inner.started_at = None;
+                inner.pause_started = None;
+                inner.paused_accum = Duration::ZERO;
+                inner.portal_node_id = None;
+                Err(e)
             }
         }
     }
@@ -237,18 +241,6 @@ impl FfmpegRecorder {
         Ok(path)
     }
 
-    pub fn toggle(&self, config: &AppConfig, portal_node: Option<u32>) -> Result<ToggleResult> {
-        let state = self.status().state;
-        if state.can_stop() {
-            let path = self.stop()?;
-            return Ok(ToggleResult::Stopped(path));
-        }
-        if state.can_start() {
-            let path = self.start(config, portal_node)?;
-            return Ok(ToggleResult::Started(path));
-        }
-        Err(anyhow!("cannot toggle while state is {}", state))
-    }
 }
 
 #[derive(Debug)]
@@ -283,7 +275,6 @@ pub fn build_ffmpeg_plan(config: &AppConfig, portal_node: Option<u32>, output: &
     ];
 
     let session = display::session_type();
-    let mode = &config.capture.mode;
 
     // Video input
     match session {
@@ -375,7 +366,6 @@ fn build_wayland_video_input(args: &mut Vec<String>, config: &AppConfig, portal_
 
 fn build_x11_video_input(args: &mut Vec<String>, config: &AppConfig) -> Result<()> {
     let fps = config.capture.fps.max(1).to_string();
-    let display_env = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
 
     let displays = display::list_displays();
     let (target_display, geometry) = resolve_x11_target(config, &displays);
@@ -385,24 +375,25 @@ fn build_x11_video_input(args: &mut Vec<String>, config: &AppConfig) -> Result<(
         None => target_display.clone(),
     };
 
-    // size arg
-    let size = geometry.as_ref().map(|g| format!("{}x{}", g.width, g.height))
-        .or_else(|| {
-            // full screen size from xrandr default? let ffmpeg detect; but x11grab usually needs -video_size for region
-            None
-        });
+    // size arg (x11grab needs -video_size for region captures)
+    let size = geometry
+        .as_ref()
+        .map(|g| format!("{}x{}", g.width, g.height));
 
-    args.push("-f".into()); args.push("x11grab".into());
-    args.push("-framerate".into()); args.push(fps);
+    args.push("-f".into());
+    args.push("x11grab".into());
+    args.push("-framerate".into());
+    args.push(fps);
     if let Some(s) = size {
-        args.push("-video_size".into()); args.push(s);
+        args.push("-video_size".into());
+        args.push(s);
     }
     let draw_mouse = if config.capture.show_cursor { "1" } else { "0" };
-    args.push("-draw_mouse".into()); args.push(draw_mouse.into());
-    // For region capture, allow following mouse? no.
-    args.push("-i".into()); args.push(input);
+    args.push("-draw_mouse".into());
+    args.push(draw_mouse.into());
+    args.push("-i".into());
+    args.push(input);
 
-    let _ = displays;
     Ok(())
 }
 

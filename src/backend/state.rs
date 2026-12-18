@@ -13,10 +13,6 @@ pub enum RecordingState {
 }
 
 impl RecordingState {
-    pub fn is_active(self) -> bool {
-        matches!(self, Self::Starting | Self::Recording | Self::Paused | Self::Stopping)
-    }
-
     pub fn can_start(self) -> bool {
         matches!(self, Self::Idle | Self::Failed)
     }

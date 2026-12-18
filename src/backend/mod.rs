@@ -6,7 +6,7 @@ pub mod state;
 
 use crate::backend::ffmpeg::{FfmpegRecorder, ToggleResult};
 use crate::backend::portal::PortalCapture;
-use crate::backend::state::{RecordingState, RecordingStatus};
+use crate::backend::state::RecordingStatus;
 use crate::config::AppConfig;
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
@@ -40,7 +40,17 @@ impl RecorderManager {
     }
 
     pub fn status(&self) -> RecordingStatus {
-        self.inner.lock().recorder.status()
+        let mut inner = self.inner.lock();
+        let status = inner.recorder.status();
+        if matches!(
+            status.state,
+            crate::backend::state::RecordingState::Idle
+                | crate::backend::state::RecordingState::Failed
+        ) {
+            // Release any leftover portal session once recording is no longer active.
+            inner.portal_capture = None;
+        }
+        status
     }
 
     pub fn start(&self, config: &AppConfig) -> Result<PathBuf> {

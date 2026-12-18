@@ -6,7 +6,6 @@ mod ui;
 
 use anyhow::{anyhow, Context, Result};
 use backend::display::{self, SessionType};
-use backend::ffmpeg::ToggleResult;
 use backend::RecorderManager;
 use clap::{Parser, Subcommand, ValueEnum};
 use config::{AppConfig, CaptureMode};

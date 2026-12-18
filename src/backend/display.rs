@@ -12,13 +12,12 @@ pub struct DisplayInfo {
 }
 
 impl DisplayInfo {
-    pub fn geometry_string(&self) -> String {
-        format!("{}x{}+{}+{}", self.width, self.height, self.x, self.y)
-    }
-
     pub fn label(&self) -> String {
         let prim = if self.primary { " (primary)" } else { "" };
-        format!("{}{} - {}x{} @ {},{}", self.name, prim, self.width, self.height, self.x, self.y)
+        format!(
+            "{}{} - {}x{} @ {},{}",
+            self.name, prim, self.width, self.height, self.x, self.y
+        )
     }
 }
 

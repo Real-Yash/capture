@@ -1,14 +1,16 @@
-use crate::backend::display::{self, SessionType};
+use crate::backend::display;
 use crate::backend::RecorderManager;
 use crate::config::{AppConfig, CaptureMode};
 use crate::control;
 use anyhow::Result;
 use gtk4::prelude::*;
-use gtk4::{glib, Align, Application, ApplicationWindow, Box as GtkBox, Button, ComboBoxText, DropDown, Entry, Grid, Label, Orientation, ScrolledWindow, SpinButton, StringList, Switch, ToggleButton};
+use gtk4::{
+    glib, Align, Box as GtkBox, Button, DropDown, Entry, Grid, Label, Orientation, ScrolledWindow,
+    SpinButton, Switch,
+};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use parking_lot::Mutex;
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +29,32 @@ pub fn run(config: AppConfig) -> Result<()> {
     let empty: [&str; 0] = [];
     app.run_with_args(&empty);
     Ok(())
+}
+
+#[derive(Clone)]
+struct Choice {
+    ids: Rc<Vec<String>>,
+}
+
+fn make_dropdown(items: &[(&str, &str)]) -> (DropDown, Choice) {
+    let labels: Vec<&str> = items.iter().map(|(_, l)| *l).collect();
+    let ids: Vec<String> = items.iter().map(|(id, _)| id.to_string()).collect();
+    let dd = DropDown::from_strings(&labels);
+    (dd, Choice { ids: Rc::new(ids) })
+}
+
+fn dropdown_selected_id(dd: &DropDown, choice: &Choice) -> Option<String> {
+    let idx = dd.selected();
+    if idx == gtk4::INVALID_LIST_POSITION {
+        return None;
+    }
+    choice.ids.get(idx as usize).cloned()
+}
+
+fn dropdown_set_id(dd: &DropDown, choice: &Choice, id: &str) {
+    if let Some((idx, _)) = choice.ids.iter().enumerate().find(|(_, v)| v.as_str() == id) {
+        dd.set_selected(idx as u32);
+    }
 }
 
 fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
@@ -57,10 +85,7 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.append(&header);
 
-    let scroll = ScrolledWindow::builder()
-        .vexpand(true)
-        .hexpand(true)
-        .build();
+    let scroll = ScrolledWindow::builder().vexpand(true).hexpand(true).build();
     let content = GtkBox::new(Orientation::Vertical, 16);
     content.set_margin_top(16);
     content.set_margin_bottom(16);
@@ -82,7 +107,10 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
     status_detail.set_halign(Align::Start);
     status_detail.set_wrap(true);
     status_detail.add_css_class("dim-label");
-    let session_label = Label::new(Some(&format!("Session: {} | Backend: ffmpeg", display::session_type())));
+    let session_label = Label::new(Some(&format!(
+        "Session: {} | Backend: ffmpeg",
+        display::session_type()
+    )));
     session_label.set_halign(Align::Start);
     session_label.add_css_class("dim-label");
 
@@ -113,33 +141,34 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
     content.append(&controls);
 
     // Settings grid
-    let grid = Grid::builder()
-        .row_spacing(10)
-        .column_spacing(12)
-        .build();
+    let grid = Grid::builder().row_spacing(10).column_spacing(12).build();
 
     let mut row = 0;
     let mode_label = Label::new(Some("Capture mode"));
     mode_label.set_halign(Align::Start);
-    let mode_combo = ComboBoxText::new();
-    let modes = CaptureMode::all();
-    for m in modes {
-        mode_combo.append(Some(mode_key(m)), m.label());
-    }
+    let mode_items: Vec<(&str, &str)> = CaptureMode::all()
+        .iter()
+        .map(|m| (mode_key(m), m.label()))
+        .collect();
+    let (mode_combo, mode_choice) = make_dropdown(&mode_items);
     let current_mode = config.lock().capture.mode.clone();
-    mode_combo.set_active_id(Some(mode_key(&current_mode)));
+    dropdown_set_id(&mode_combo, &mode_choice, mode_key(&current_mode));
     grid.attach(&mode_label, 0, row, 1, 1);
     grid.attach(&mode_combo, 1, row, 1, 1);
     row += 1;
 
     let display_label = Label::new(Some("Display target"));
     display_label.set_halign(Align::Start);
-    let display_combo = ComboBoxText::new();
-    display_combo.append(Some("auto"), "Auto / Primary");
+    let mut display_items: Vec<(String, String)> = vec![("auto".to_string(), "Auto / Primary".to_string())];
     for d in display::list_displays() {
-        display_combo.append(Some(&d.name), &d.label());
+        display_items.push((d.name.clone(), d.label()));
     }
-    display_combo.set_active_id(Some("auto"));
+    let display_refs: Vec<(&str, &str)> = display_items
+        .iter()
+        .map(|(id, label)| (id.as_str(), label.as_str()))
+        .collect();
+    let (display_combo, display_choice) = make_dropdown(&display_refs);
+    dropdown_set_id(&display_combo, &display_choice, "auto");
     grid.attach(&display_label, 0, row, 1, 1);
     grid.attach(&display_combo, 1, row, 1, 1);
     row += 1;
@@ -148,7 +177,9 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
     region_label.set_halign(Align::Start);
     let region_entry = Entry::new();
     region_entry.set_placeholder_text(Some("e.g. 100,100,1280,720 (X11)"));
-    if let Some(r) = &config.lock().capture.region { region_entry.set_text(r); }
+    if let Some(r) = &config.lock().capture.region {
+        region_entry.set_text(r);
+    }
     grid.attach(&region_label, 0, row, 1, 1);
     grid.attach(&region_entry, 1, row, 1, 1);
     row += 1;
@@ -157,18 +188,23 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
     app_label.set_halign(Align::Start);
     let app_entry = Entry::new();
     app_entry.set_placeholder_text(Some("Window name/class/0xid (X11) or leave for portal picker"));
-    if let Some(a) = &config.lock().capture.app_target { app_entry.set_text(a); }
+    if let Some(a) = &config.lock().capture.app_target {
+        app_entry.set_text(a);
+    }
     grid.attach(&app_label, 0, row, 1, 1);
     grid.attach(&app_entry, 1, row, 1, 1);
     row += 1;
 
     let res_label = Label::new(Some("Resolution"));
     res_label.set_halign(Align::Start);
-    let res_combo = ComboBoxText::new();
-    for r in ["source", "3840x2160", "2560x1440", "1920x1080", "1280x720"] {
-        res_combo.append(Some(r), r);
-    }
-    res_combo.set_active_id(Some(&config.lock().capture.resolution));
+    let (res_combo, res_choice) = make_dropdown(&[
+        ("source", "source"),
+        ("3840x2160", "3840x2160"),
+        ("2560x1440", "2560x1440"),
+        ("1920x1080", "1920x1080"),
+        ("1280x720", "1280x720"),
+    ]);
+    dropdown_set_id(&res_combo, &res_choice, &config.lock().capture.resolution);
     grid.attach(&res_label, 0, row, 1, 1);
     grid.attach(&res_combo, 1, row, 1, 1);
     row += 1;
@@ -183,22 +219,28 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
 
     let enc_label = Label::new(Some("Encoder"));
     enc_label.set_halign(Align::Start);
-    let enc_combo = ComboBoxText::new();
-    for e in ["auto", "h264", "h264_vaapi", "h264_nvenc", "vp9", "av1"] {
-        enc_combo.append(Some(e), e);
-    }
-    enc_combo.set_active_id(Some(&config.lock().capture.encoder));
+    let (enc_combo, enc_choice) = make_dropdown(&[
+        ("auto", "auto"),
+        ("h264", "h264"),
+        ("h264_vaapi", "h264_vaapi"),
+        ("h264_nvenc", "h264_nvenc"),
+        ("vp9", "vp9"),
+        ("av1", "av1"),
+    ]);
+    dropdown_set_id(&enc_combo, &enc_choice, &config.lock().capture.encoder);
     grid.attach(&enc_label, 0, row, 1, 1);
     grid.attach(&enc_combo, 1, row, 1, 1);
     row += 1;
 
     let preset_label = Label::new(Some("Quality preset"));
     preset_label.set_halign(Align::Start);
-    let preset_combo = ComboBoxText::new();
-    for p in ["performance", "balanced", "quality", "lossless"] {
-        preset_combo.append(Some(p), p);
-    }
-    preset_combo.set_active_id(Some(&config.lock().capture.preset));
+    let (preset_combo, preset_choice) = make_dropdown(&[
+        ("performance", "performance"),
+        ("balanced", "balanced"),
+        ("quality", "quality"),
+        ("lossless", "lossless"),
+    ]);
+    dropdown_set_id(&preset_combo, &preset_choice, &config.lock().capture.preset);
     grid.attach(&preset_label, 0, row, 1, 1);
     grid.attach(&preset_combo, 1, row, 1, 1);
     row += 1;
@@ -213,11 +255,12 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
 
     let fmt_label = Label::new(Some("Format"));
     fmt_label.set_halign(Align::Start);
-    let fmt_combo = ComboBoxText::new();
-    for f in ["mp4", "mkv", "webm"] {
-        fmt_combo.append(Some(f), f);
-    }
-    fmt_combo.set_active_id(Some(&config.lock().capture.format));
+    let (fmt_combo, fmt_choice) = make_dropdown(&[
+        ("mp4", "mp4"),
+        ("mkv", "mkv"),
+        ("webm", "webm"),
+    ]);
+    dropdown_set_id(&fmt_combo, &fmt_choice, &config.lock().capture.format);
     grid.attach(&fmt_label, 0, row, 1, 1);
     grid.attach(&fmt_combo, 1, row, 1, 1);
     row += 1;
@@ -264,7 +307,6 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
     cursor_switch.set_halign(Align::Start);
     grid.attach(&cursor_label, 0, row, 1, 1);
     grid.attach(&cursor_switch, 1, row, 1, 1);
-    row += 1;
 
     content.append(&grid);
 
@@ -305,15 +347,21 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
         status_label,
         status_detail,
         mode_combo,
+        mode_choice,
         display_combo,
+        display_choice,
         region_entry,
         app_entry,
         res_combo,
+        res_choice,
         fps_spin,
         enc_combo,
+        enc_choice,
         preset_combo,
+        preset_choice,
         br_spin,
         fmt_combo,
+        fmt_choice,
         sys_switch,
         mic_switch,
         out_entry,
@@ -337,30 +385,24 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
     }
     {
         let s = state.clone();
-        btn_stop.connect_clicked(move |_| {
-            match s.manager.stop() {
-                Ok(Some(path)) => s.set_status("Idle", &format!("Saved: {}", path.display())),
-                Ok(None) => s.set_status("Idle", "Stopped."),
-                Err(e) => s.set_status("Error", &format!("{e}")),
-            }
+        btn_stop.connect_clicked(move |_| match s.manager.stop() {
+            Ok(Some(path)) => s.set_status("Idle", &format!("Saved: {}", path.display())),
+            Ok(None) => s.set_status("Idle", "Stopped."),
+            Err(e) => s.set_status("Error", &format!("{e}")),
         });
     }
     {
         let s = state.clone();
-        btn_pause.connect_clicked(move |_| {
-            match s.manager.pause() {
-                Ok(()) => s.set_status("Paused", "Recording paused."),
-                Err(e) => s.set_status("Error", &format!("{e}")),
-            }
+        btn_pause.connect_clicked(move |_| match s.manager.pause() {
+            Ok(()) => s.set_status("Paused", "Recording paused."),
+            Err(e) => s.set_status("Error", &format!("{e}")),
         });
     }
     {
         let s = state.clone();
-        btn_resume.connect_clicked(move |_| {
-            match s.manager.resume() {
-                Ok(()) => s.set_status("Recording", "Recording resumed."),
-                Err(e) => s.set_status("Error", &format!("{e}")),
-            }
+        btn_resume.connect_clicked(move |_| match s.manager.resume() {
+            Ok(()) => s.set_status("Recording", "Recording resumed."),
+            Err(e) => s.set_status("Error", &format!("{e}")),
         });
     }
     {
@@ -368,7 +410,9 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
         btn_save.connect_clicked(move |_| {
             s.sync_config_from_ui();
             match s.config.lock().save() {
-                Ok(path) => s.save_status.set_text(&format!("Saved: {}", path.display())),
+                Ok(path) => s
+                    .save_status
+                    .set_text(&format!("Saved: {}", path.display())),
                 Err(e) => s.save_status.set_text(&format!("Save failed: {e}")),
             }
         });
@@ -384,26 +428,35 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
             let ctrl = modifier.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = modifier.contains(gdk::ModifierType::SHIFT_MASK);
             if ctrl && !shift && key == gdk::Key::r {
-                // toggle
                 s.sync_config_from_ui();
                 let cfg = s.config.lock().clone();
                 let st = s.manager.status().state;
                 match s.manager.toggle(&cfg) {
-                    Ok(crate::backend::ffmpeg::ToggleResult::Started(p)) => s.set_status("Recording", &format!("Output: {}", p.display())),
-                    Ok(crate::backend::ffmpeg::ToggleResult::Stopped(Some(p))) => s.set_status("Idle", &format!("Saved: {}", p.display())),
-                    Ok(crate::backend::ffmpeg::ToggleResult::Stopped(None)) => s.set_status("Idle", "Stopped."),
+                    Ok(crate::backend::ffmpeg::ToggleResult::Started(p)) => {
+                        s.set_status("Recording", &format!("Output: {}", p.display()))
+                    }
+                    Ok(crate::backend::ffmpeg::ToggleResult::Stopped(Some(p))) => {
+                        s.set_status("Idle", &format!("Saved: {}", p.display()))
+                    }
+                    Ok(crate::backend::ffmpeg::ToggleResult::Stopped(None)) => {
+                        s.set_status("Idle", "Stopped.")
+                    }
                     Err(e) => s.set_status("Error", &format!("{} (state was {})", e, st)),
                 }
                 return glib::Propagation::Stop;
             }
             if ctrl && !shift && key == gdk::Key::p {
-                let _ = s.manager.pause();
-                s.set_status("Paused", "Recording paused.");
+                match s.manager.pause() {
+                    Ok(()) => s.set_status("Paused", "Recording paused."),
+                    Err(e) => s.set_status("Error", &format!("{e}")),
+                }
                 return glib::Propagation::Stop;
             }
             if ctrl && shift && (key == gdk::Key::P || key == gdk::Key::p) {
-                let _ = s.manager.resume();
-                s.set_status("Recording", "Recording resumed.");
+                match s.manager.resume() {
+                    Ok(()) => s.set_status("Recording", "Recording resumed."),
+                    Err(e) => s.set_status("Error", &format!("{e}")),
+                }
                 return glib::Propagation::Stop;
             }
             if ctrl && !shift && key == gdk::Key::s {
@@ -466,16 +519,22 @@ struct UiState {
     config: Arc<Mutex<AppConfig>>,
     status_label: Label,
     status_detail: Label,
-    mode_combo: ComboBoxText,
-    display_combo: ComboBoxText,
+    mode_combo: DropDown,
+    mode_choice: Choice,
+    display_combo: DropDown,
+    display_choice: Choice,
     region_entry: Entry,
     app_entry: Entry,
-    res_combo: ComboBoxText,
+    res_combo: DropDown,
+    res_choice: Choice,
     fps_spin: SpinButton,
-    enc_combo: ComboBoxText,
-    preset_combo: ComboBoxText,
+    enc_combo: DropDown,
+    enc_choice: Choice,
+    preset_combo: DropDown,
+    preset_choice: Choice,
     br_spin: SpinButton,
-    fmt_combo: ComboBoxText,
+    fmt_combo: DropDown,
+    fmt_choice: Choice,
     sys_switch: Switch,
     mic_switch: Switch,
     out_entry: Entry,
@@ -492,26 +551,38 @@ impl UiState {
 
     fn sync_config_from_ui(&self) {
         let mut cfg = self.config.lock();
-        if let Some(id) = self.mode_combo.active_id() {
+        if let Some(id) = dropdown_selected_id(&self.mode_combo, &self.mode_choice) {
             cfg.capture.mode = mode_from_key(&id);
         }
-        if let Some(id) = self.display_combo.active_id() {
+        if let Some(id) = dropdown_selected_id(&self.display_combo, &self.display_choice) {
             if id == "auto" {
                 cfg.capture.display_target = None;
             } else {
-                cfg.capture.display_target = Some(id.to_string());
+                cfg.capture.display_target = Some(id);
             }
         }
         let region = self.region_entry.text().to_string();
-        cfg.capture.region = if region.trim().is_empty() { None } else { Some(region) };
+        cfg.capture.region = if region.trim().is_empty() {
+            None
+        } else {
+            Some(region)
+        };
         let app = self.app_entry.text().to_string();
         cfg.capture.app_target = if app.trim().is_empty() { None } else { Some(app) };
-        if let Some(id) = self.res_combo.active_id() { cfg.capture.resolution = id.to_string(); }
+        if let Some(id) = dropdown_selected_id(&self.res_combo, &self.res_choice) {
+            cfg.capture.resolution = id;
+        }
         cfg.capture.fps = self.fps_spin.value() as u32;
-        if let Some(id) = self.enc_combo.active_id() { cfg.capture.encoder = id.to_string(); }
-        if let Some(id) = self.preset_combo.active_id() { cfg.capture.preset = id.to_string(); }
+        if let Some(id) = dropdown_selected_id(&self.enc_combo, &self.enc_choice) {
+            cfg.capture.encoder = id;
+        }
+        if let Some(id) = dropdown_selected_id(&self.preset_combo, &self.preset_choice) {
+            cfg.capture.preset = id;
+        }
         cfg.capture.bitrate_kbps = self.br_spin.value() as u32;
-        if let Some(id) = self.fmt_combo.active_id() { cfg.capture.format = id.to_string(); }
+        if let Some(id) = dropdown_selected_id(&self.fmt_combo, &self.fmt_choice) {
+            cfg.capture.format = id;
+        }
         cfg.audio.system_audio = self.sys_switch.is_active();
         cfg.audio.microphone = self.mic_switch.is_active();
         cfg.output.directory = self.out_entry.text().to_string();
