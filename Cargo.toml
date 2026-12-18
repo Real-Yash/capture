@@ -1,8 +1,8 @@
 [package]
-name = "capture"
+name = "capture-lite"
 version = "0.1.0"
 edition = "2021"
-description = "Linux-native, keyboard-first screen recorder"
+description = "Lightweight Linux screen recorder (GTK4/libadwaita)"
 license = "MIT"
 
 [dependencies]

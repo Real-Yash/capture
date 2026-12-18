@@ -8,7 +8,7 @@ cargo build --quiet
 
 # Default to UI when no args are provided; otherwise forward args to the binary.
 if [ "$#" -eq 0 ]; then
-  exec ./target/debug/capture ui
+  exec ./target/debug/capture-lite ui
 else
-  exec ./target/debug/capture "$@"
+  exec ./target/debug/capture-lite "$@"
 fi

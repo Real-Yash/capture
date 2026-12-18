@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Capture
+Name=Capture Lite
 Comment=Record your screen
-Exec=capture ui
+Exec=capture-lite ui
 Icon=media-record-symbolic
 Terminal=false
 Categories=AudioVideo;Recorder;GTK;

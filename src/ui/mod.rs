@@ -89,7 +89,7 @@ fn build_ui(app: &adw::Application, config: Arc<Mutex<AppConfig>>) {
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("Capture")
+        .title("Capture Lite")
         .default_width(460)
         .default_height(560)
         .build();

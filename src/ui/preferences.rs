@@ -256,7 +256,7 @@ pub fn show_shortcuts(parent: &adw::ApplicationWindow, cfg: &AppConfig) {
         ("Stop recording", &cfg.shortcuts.stop_record),
         ("Pause recording", &cfg.shortcuts.pause_record),
         ("Resume recording", &cfg.shortcuts.resume_record),
-        ("Open Capture", &cfg.shortcuts.open_ui),
+        ("Open Capture Lite", &cfg.shortcuts.open_ui),
     ] {
         global_group.add(&shortcut_row(title, accel));
     }

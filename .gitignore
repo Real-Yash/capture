@@ -1,2 +1,6 @@
 /target
 /tmp
+
+# makepkg artifacts
+/pkg/
+*.pkg.tar.*

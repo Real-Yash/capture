@@ -1,8 +1,8 @@
-# Capture
+# Capture Lite
 
 A Linux-native, keyboard-first screen recorder written in Rust.
 
-Capture is built for fast, reliable desktop recording on Linux with a clean minimal GTK4/libadwaita UI and a CLI/control interface that works well with keyboard-driven workflows and window-manager keybindings.
+Capture Lite is built for fast, reliable desktop recording on Linux with a clean minimal GTK4/libadwaita UI and a CLI/control interface that works well with keyboard-driven workflows and window-manager keybindings.
 
 ## Highlights
 
@@ -69,26 +69,26 @@ Pause/resume is implemented with Linux process control (`SIGSTOP`/`SIGCONT`) for
 
 ```bash
 # Launch UI
-capture ui
+capture-lite ui
 
 # Start recording (blocks until Ctrl+C)
-capture start --mode fullscreen
-capture start --mode display --display DP-1 --fps 60 --resolution 1920x1080
-capture start --mode region --region 100,100,1280,720
-capture start --mode application --app firefox
-capture start --system-audio true --mic true --format mkv
+capture-lite start --mode fullscreen
+capture-lite start --mode display --display DP-1 --fps 60 --resolution 1920x1080
+capture-lite start --mode region --region 100,100,1280,720
+capture-lite start --mode application --app firefox
+capture-lite start --system-audio true --mic true --format mkv
 
 # Control a running UI/daemon
-capture daemon            # headless control daemon
-capture toggle
-capture pause
-capture resume
-capture stop
-capture status
+capture-lite daemon            # headless control daemon
+capture-lite toggle
+capture-lite pause
+capture-lite resume
+capture-lite stop
+capture-lite status
 
 # Inspect environment
-capture devices
-capture doctor
+capture-lite devices
+capture-lite doctor
 
 # Config
 capture config path
@@ -100,13 +100,13 @@ capture config show
 
 For reliable global shortcuts across compositors, bind your desktop/window manager shortcuts to Capture commands:
 
-- `capture toggle`
-- `capture start`
-- `capture stop`
-- `capture pause`
-- `capture resume`
+- `capture-lite toggle`
+- `capture-lite start`
+- `capture-lite stop`
+- `capture-lite pause`
+- `capture-lite resume`
 
-When the UI or `capture daemon` is running, these commands use a local Unix control socket.
+When the UI or `capture-lite daemon` is running, these commands use a local Unix control socket.
 
 ## Output
 

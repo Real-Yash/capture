@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser, Debug)]
-#[command(name = "capture")]
-#[command(about = "Linux-native, keyboard-first screen recorder", long_about = None, version)]
+#[command(name = "capture-lite")]
+#[command(about = "Lightweight Linux screen recorder", long_about = None, version)]
 struct Cli {
     /// Path to config file (defaults to XDG config location)
     #[arg(long, global = true)]
@@ -283,7 +283,7 @@ fn control_via_pidfile(cmd: &str) -> Result<()> {
             }
             _ => {
                 return Err(anyhow!(
-                    "No active capture daemon found at {}. Start the UI (`capture ui`) or run `capture daemon` to enable keyboard/CLI control.",
+                    "No active capture daemon found at {}. Start the UI (`capture-lite ui`) or run `capture-lite daemon` to enable keyboard/CLI control.",
                     sock.display()
                 ));
             }
@@ -311,13 +311,13 @@ fn run_daemon(config: AppConfig) -> Result<()> {
     }
     {
         let cfg = config.lock();
-        println!("capture daemon running");
+        println!("capture-lite daemon running");
         println!("control socket: {}", control::control_socket_path().display());
         println!("global shortcuts (configured): toggle={}, start={}, stop={}, pause={}, resume={}, open_ui={}",
             cfg.shortcuts.toggle_record, cfg.shortcuts.start_record, cfg.shortcuts.stop_record,
             cfg.shortcuts.pause_record, cfg.shortcuts.resume_record, cfg.shortcuts.open_ui);
     }
-    println!("Use: capture toggle|start|stop|pause|resume|status");
+    println!("Use: capture-lite toggle|start|stop|pause|resume|status");
     wait_for_ctrl_c();
     // best-effort stop on exit
     let _ = manager.stop();
@@ -357,8 +357,8 @@ fn print_devices() {
 }
 
 fn run_doctor(config: &AppConfig) {
-    println!("Capture doctor");
-    println!("==============");
+    println!("Capture Lite doctor");
+    println!("==================");
     println!("Session type: {}", display::session_type());
     println!("Config path:  {}", AppConfig::config_path().map(|p| p.display().to_string()).unwrap_or_else(|e| e.to_string()));
     println!();
